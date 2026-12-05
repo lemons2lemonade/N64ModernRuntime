@@ -19,6 +19,7 @@
 #include <Windows.h>
 #endif
 
+#include <cstddef>
 #include <unordered_map>
 #include <mutex>
 static std::mutex ctx_shadow_mutex;
@@ -36,6 +37,20 @@ static UltraThreadContext* get_thread_context(RDRAM_ARG PTR(OSThread) t_) {
         return it->second;
     }
     return nullptr;
+}
+
+// Equivalence hashing (MC_FRAME_HASH): the RDRAM offsets of every created guest OSThread's
+// `context` field, which holds a host pointer that moves with the binary's layout. Hashes
+// compare builds of different code (default vs output_mode = "m33"), so they skip these bytes.
+extern "C" size_t ultramodern_host_pointer_spans(uint32_t* offsets, size_t max) {
+    std::lock_guard<std::mutex> lock(ctx_shadow_mutex);
+    size_t n = 0;
+    for (const auto& [t_, ctx] : ctx_shadow) {
+        (void)ctx;
+        if (n < max) offsets[n] = (uint32_t)t_ - 0x80000000u + (uint32_t)offsetof(OSThread, context);
+        n++;
+    }
+    return n;
 }
 
 static ultramodern::threads::callbacks_t threads_callbacks;

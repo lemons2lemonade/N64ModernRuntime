@@ -16,6 +16,7 @@
 #include <charconv>
 
 #include "recomp.h"
+#include "recomp_m33.h"
 #include "librecomp/overlays.hpp"
 #include "librecomp/game.hpp"
 #include "xxHash/xxh3.h"
@@ -521,6 +522,12 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
     if (game_entry.thread_create_callback != nullptr) {
         game_entry.thread_create_callback(rdram, &ctx);
     }
+
+    // output_mode = "m33": this thread's state, for mapped code reached other than through a
+    // struct entry thunk (which sets it too).
+    recomp_m33_rdram = rdram;
+    recomp_m33_state.sp = (uint32_t)ctx.r29;
+    recomp_m33_state.ctx = &ctx;
 
     recomp_func_t* func = get_function(addr);
     func(rdram, &ctx);

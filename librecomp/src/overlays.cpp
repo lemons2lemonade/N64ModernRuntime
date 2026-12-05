@@ -10,6 +10,7 @@
 #include "ultramodern/ultramodern.hpp"
 
 #include "recomp.h"
+#include "recomp_m33.h"
 #include "recompiler/context.h"
 #include "overlays.hpp"
 #include "sections.h"
@@ -39,6 +40,9 @@ static std::unordered_map<uint32_t, uint16_t> code_sections_by_rom{};
 static std::unordered_map<uint32_t, uint16_t> patch_code_sections_by_rom{};
 static std::vector<LoadedSection> loaded_sections{};
 static std::unordered_map<int32_t, recomp_func_t*> func_map{};
+// output_mode = "m33": each function's mapped entry, keyed by its struct entry. Function pointers
+// never move, so overlay loads and unloads need not touch it.
+static std::unordered_map<recomp_func_t*, recomp_m33_func_t*> m33_by_func{};
 static std::unordered_map<std::string, recomp_func_t*> base_exports{};
 static std::unordered_map<std::string, recomp_func_ext_t*> ext_base_exports{};
 static std::unordered_map<std::string, size_t> base_events;
@@ -51,6 +55,14 @@ int32_t* section_addresses = nullptr;
 void recomp::overlays::register_overlays(const overlay_section_table_data_t& sections, const overlays_by_index_t& overlays) {
     sections_info = sections;
     overlays_info = overlays;
+    for (size_t i = 0; i < sections.num_code_sections; i++) {
+        const SectionTableEntry& section = sections.code_sections[i];
+        for (size_t f = 0; f < section.num_funcs; f++) {
+            if (section.funcs[f].func_m33 != nullptr) {
+                m33_by_func.emplace(section.funcs[f].func, section.funcs[f].func_m33);
+            }
+        }
+    }
 }
 
 void recomp::overlays::register_patches(const char* patch, std::size_t size, SectionTableEntry* sections, size_t num_sections) {
@@ -415,6 +427,41 @@ extern "C" recomp_func_t * get_function(int32_t addr) {
         std::exit(EXIT_FAILURE);
     }
     return func_find->second;
+}
+
+// The mapped entry of a function with none in the tables (default-mode sections, patches,
+// runtime-added functions): the struct entry get_function_m33 just resolved, on this thread.
+// LOOKUP_FUNC_M33(r)(args) makes no other lookup between resolving and calling.
+static thread_local recomp_func_t* m33_pending = nullptr;
+
+static uint64_t RECOMP_M33_PCS m33_generic(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float a12, float a14) {
+    recomp_func_t* func = m33_pending;
+    recomp_context* ctx = recomp_m33_state.ctx;
+    ctx->r4 = (gpr)(int32_t)a0;
+    ctx->r5 = (gpr)(int32_t)a1;
+    ctx->r6 = (gpr)(int32_t)a2;
+    ctx->r7 = (gpr)(int32_t)a3;
+    ctx->f12.fl = a12;
+    ctx->f14.fl = a14;
+    ctx->r29 = (gpr)(int32_t)recomp_m33_state.sp;
+    ctx->f0.u64 = recomp_m33_state.f0;
+    ctx->f2.u64 = recomp_m33_state.f2;
+    func(recomp_m33_rdram, ctx);
+    recomp_m33_state.ctx = ctx;
+    recomp_m33_state.f0 = ctx->f0.u64;
+    recomp_m33_state.f2 = ctx->f2.u64;
+    recomp_m33_state.sp = (uint32_t)ctx->r29;
+    return (uint64_t)(uint32_t)ctx->r2 | (uint64_t)(uint32_t)ctx->r3 << 32;
+}
+
+extern "C" recomp_m33_func_t* get_function_m33(int32_t addr) {
+    recomp_func_t* func = get_function(addr);
+    auto it = m33_by_func.find(func);
+    if (it != m33_by_func.end()) {
+        return it->second;
+    }
+    m33_pending = func;
+    return m33_generic;
 }
 
 std::unordered_map<recomp_func_t*, recomp::overlays::BasePatchedFunction> recomp::overlays::get_base_patched_funcs() {
