@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <atomic>
 #include <thread>
 #include <variant>
 #include <set>
@@ -75,7 +76,19 @@ std::chrono::high_resolution_clock::time_point ticks_to_timepoint(uint64_t ticks
     return start_time + ticks_to_duration(ticks);
 }
 
+// MC_TIMER_DETERMINISTIC=1: the count advances only when a frame is submitted (equiv_timer_tick,
+// called by the host's graphics sink), by one 60 Hz frame of the 46.875 MHz counter, so two runs
+// of the same input read the same counts. Every game-visible time reads it: counts, OS time and
+// timer deadlines.
+static std::atomic<uint64_t> deterministic_ticks{0};
+static bool timer_deterministic() {
+    static const bool on = [] { const char* e = std::getenv("MC_TIMER_DETERMINISTIC"); return e && e[0] == '1'; }();
+    return on;
+}
+extern "C" void equiv_timer_tick(void) { deterministic_ticks += 46875000 / 60; }
+
 uint64_t time_now() {
+    if (timer_deterministic()) return deterministic_ticks.load();
     return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
 }
 
