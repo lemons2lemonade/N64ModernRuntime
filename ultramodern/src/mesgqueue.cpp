@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include <bitset>
 #include <cstdio>
 #include <unordered_map>
@@ -151,9 +153,25 @@ void dequeue_external_messages(RDRAM_ARG1) {
     }
 }
 
+// Step mode: an empty queue while waiting means every game thread is blocked, so step game time.
+static bool det_try_dequeue(RDRAM_ARG QueuedMessage& to_send, int max_steps) {
+    for (int i = 0; i < max_steps; i++) {
+        if (external_messages.try_dequeue(to_send)) return true;
+        ultramodern::det_step(PASS_RDRAM1);
+    }
+    return external_messages.try_dequeue(to_send);
+}
+
 void ultramodern::wait_for_external_message(RDRAM_ARG1) {
     QueuedMessage to_send;
-    external_messages.wait_dequeue(to_send);
+    if (ultramodern::deterministic()) {
+        if (!det_try_dequeue(PASS_RDRAM to_send, 1 << 20)) {
+            fprintf(stderr, "[det] game idle with no event due after 2^20 steps\n");
+            std::abort();
+        }
+    } else {
+        external_messages.wait_dequeue(to_send);
+    }
     if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
         external_messages.enqueue(to_send);
     }
@@ -161,7 +179,10 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
 
 void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
     QueuedMessage to_send;
-    if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
+    bool got = ultramodern::deterministic()
+        ? det_try_dequeue(PASS_RDRAM to_send, 1)
+        : external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis});
+    if (got) {
         if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
             external_messages.enqueue(to_send);
         }

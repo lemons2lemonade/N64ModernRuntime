@@ -36,6 +36,16 @@ void preinit(RDRAM_ARG renderer::WindowHandle window_handle);
 void init_saving(RDRAM_ARG1);
 void init_events(RDRAM_ARG renderer::WindowHandle window_handle);
 void init_timers(RDRAM_ARG1);
+
+// Deterministic step mode (MC_DETERMINISTIC=1): no host thread delivers events on its own clock.
+// RSP tasks complete before osSpTaskStart returns; timers and VI retraces fire only when every
+// game thread is blocked (det_step), in time order, and game time jumps to each event as it fires.
+bool deterministic();
+void det_step(RDRAM_ARG1);
+uint64_t det_now();
+void det_set_now(uint64_t ticks);
+uint64_t det_next_timer(RDRAM_ARG1);
+void det_fire_timers(RDRAM_ARG uint64_t now);
 void init_thread_cleanup();
 
 // Saving

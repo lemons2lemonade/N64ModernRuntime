@@ -1,3 +1,6 @@
+#include <new>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdio>
 #include <thread>
 #include <cassert>
@@ -274,6 +277,25 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
     }
 }
 
+// Step mode: thread contexts come from a static pool in creation order, never reused, so the host
+// pointer ultramodern keeps in each guest OSThread is the same in every run.
+static UltraThreadContext* new_thread_context() {
+    if (!ultramodern::deterministic()) return new UltraThreadContext{};
+    constexpr int pool_slots = 256;
+    alignas(UltraThreadContext) static unsigned char pool[pool_slots][sizeof(UltraThreadContext)];
+    static int used = 0;
+    if (used == pool_slots) {
+        fprintf(stderr, "[det] thread context pool exhausted (%d threads created)\n", pool_slots);
+        std::abort();
+    }
+    return new (pool[used++]) UltraThreadContext{};
+}
+
+static void delete_thread_context(UltraThreadContext* context) {
+    if (ultramodern::deterministic()) context->~UltraThreadContext();
+    else delete context;
+}
+
 extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_func_t) entrypoint, PTR(void) arg, PTR(void) sp, OSPri pri) {
     debug_printf("[os] Create Thread %d\n", id);
     OSThread *t = TO_PTR(OSThread, t_);
@@ -287,7 +309,7 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
 
     // Spawn a new thread, which will immediately pause itself and wait until it's been started.
     // Pass the context as an argument to the thread function to ensure that it can't get cleared before the thread captures its value.
-    UltraThreadContext* context = new UltraThreadContext{};
+    UltraThreadContext* context = new_thread_context();
     t->context = context;
     {
         std::lock_guard<std::mutex> lock(ctx_shadow_mutex);
@@ -419,7 +441,7 @@ void thread_cleaner_func() {
             debug_printf("[Cleanup] Deleting thread context %p\n", to_delete);
 
             to_delete->host_thread.join();
-            delete to_delete;
+            delete_thread_context(to_delete);
         }
     }
 }

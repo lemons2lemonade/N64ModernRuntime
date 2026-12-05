@@ -1,5 +1,7 @@
 #include <cstdlib>
 #include <atomic>
+#include <algorithm>
+#include <vector>
 #include <thread>
 #include <variant>
 #include <set>
@@ -76,19 +78,16 @@ std::chrono::high_resolution_clock::time_point ticks_to_timepoint(uint64_t ticks
     return start_time + ticks_to_duration(ticks);
 }
 
-// MC_TIMER_DETERMINISTIC=1: the count advances only when a frame is submitted (equiv_timer_tick,
-// called by the host's graphics sink), by one 60 Hz frame of the 46.875 MHz counter, so two runs
-// of the same input read the same counts. Every game-visible time reads it: counts, OS time and
-// timer deadlines.
 static std::atomic<uint64_t> deterministic_ticks{0};
-static bool timer_deterministic() {
-    static const bool on = [] { const char* e = std::getenv("MC_TIMER_DETERMINISTIC"); return e && e[0] == '1'; }();
+bool ultramodern::deterministic() {
+    static const bool on = [] { const char* e = std::getenv("MC_DETERMINISTIC"); return e && e[0] == '1'; }();
     return on;
 }
-extern "C" void equiv_timer_tick(void) { deterministic_ticks += 46875000 / 60; }
+uint64_t ultramodern::det_now() { return deterministic_ticks.load(); }
+void ultramodern::det_set_now(uint64_t ticks) { deterministic_ticks = ticks; }
 
 uint64_t time_now() {
-    if (timer_deterministic()) return deterministic_ticks.load();
+    if (ultramodern::deterministic()) return deterministic_ticks.load();
     return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
 }
 
@@ -204,6 +203,36 @@ extern "C" void osSetTime(OSTime t) {
     ostime_offset = time_now() - t;
 }
 
+// Step-mode timers: touched only by game threads, which run one at a time.
+static std::vector<PTR(OSTimer)> det_timers;
+
+static std::vector<PTR(OSTimer)>::iterator det_earliest(RDRAM_ARG1) {
+    return std::min_element(det_timers.begin(), det_timers.end(), [PASS_RDRAM1](PTR(OSTimer) a, PTR(OSTimer) b) {
+        uint64_t ta = TO_PTR(OSTimer, a)->timestamp, tb = TO_PTR(OSTimer, b)->timestamp;
+        return ta != tb ? ta < tb : a < b;
+    });
+}
+
+uint64_t ultramodern::det_next_timer(RDRAM_ARG1) {
+    if (det_timers.empty()) return UINT64_MAX;
+    return TO_PTR(OSTimer, *det_earliest(PASS_RDRAM1))->timestamp;
+}
+
+void ultramodern::det_fire_timers(RDRAM_ARG uint64_t now) {
+    while (!det_timers.empty()) {
+        auto it = det_earliest(PASS_RDRAM1);
+        OSTimer* t = TO_PTR(OSTimer, *it);
+        if (t->timestamp > now) return;
+        PTR(OSTimer) t_ = *it;
+        det_timers.erase(it);
+        ultramodern::enqueue_external_message_src(t->mq, t->msg, false, ultramodern::EventMessageSource::Timer);
+        if (t->interval != 0) {
+            t->timestamp = t->interval + now;
+            det_timers.push_back(t_);
+        }
+    }
+}
+
 extern "C" int osSetTimer(RDRAM_ARG PTR(OSTimer) t_, OSTime countdown, OSTime interval, PTR(OSMesgQueue) mq, OSMesg msg) {
     OSTimer* t = TO_PTR(OSTimer, t_);
 
@@ -218,12 +247,21 @@ extern "C" int osSetTimer(RDRAM_ARG PTR(OSTimer) t_, OSTime countdown, OSTime in
     t->mq = mq;
     t->msg = msg;
 
+    if (ultramodern::deterministic()) {
+        std::erase(det_timers, t_);
+        det_timers.push_back(t_);
+        return 0;
+    }
     timer_context.action_queue.enqueue(AddTimerAction{ t_ });
 
     return 0;
 }
 
 extern "C" int osStopTimer(RDRAM_ARG PTR(OSTimer) t_) {
+    if (ultramodern::deterministic()) {
+        std::erase(det_timers, t_);
+        return 0;
+    }
     timer_context.action_queue.enqueue(RemoveTimerAction{ t_ });
 
     // TODO don't blindly return 0 here; requires some response from the timer thread to know what the returned value was

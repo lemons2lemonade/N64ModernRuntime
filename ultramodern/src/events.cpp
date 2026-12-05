@@ -8,6 +8,7 @@
 #include <mutex>
 #include <queue>
 #include <cstring>
+#include <vector>
 
 #include "blockingconcurrentqueue.h"
 
@@ -184,6 +185,57 @@ extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
 
 void set_dummy_vi(bool odd);
 
+// One VI retrace: screen update, VI register swap, and the VI/AI messages it raises.
+static int vi_remaining_retraces = 1;
+static void vi_tick() {
+    // If the game hasn't started yet, set a dummy VI mode and origin.
+    // Also install the dummy mode if the game IS "started" but has not yet
+    // handed us a real VI mode via osViSetMode (next_state->mode still null).
+    // Without this second condition there is a startup race: if start_game()
+    // sets game_status=Running before/at the moment preinit() spawns this VI
+    // thread, the very first tick sees is_game_started()==true, skips the dummy
+    // path, and update_vi() below dereferences a null next_state->mode
+    // (&next_mode->comRegs, fault @+0x1c) → SIGSEGV. Guarding on a null mode
+    // makes the ordering race-safe (and covers the general "running but no VI
+    // mode set yet" window before the game's first osViSetMode).
+    if (!ultramodern::is_game_started() || events_context.vi.get_next_state()->mode == nullptr) {
+        static bool odd = false;
+        set_dummy_vi(odd);
+        odd = !odd;
+    }
+
+    // Queue a screen update for the graphics thread with the current VI register state.
+    // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
+    events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
+
+    // Update VI registers and swap VI modes.
+    events_context.vi.update_vi();
+
+    // If the game has started, handle sending VI and AI events.
+    if (ultramodern::is_game_started()) {
+        vi_remaining_retraces--;
+
+        std::lock_guard lock{ events_context.message_mutex };
+        ViState* cur_state = events_context.vi.get_cur_state();
+        if (vi_remaining_retraces == 0) {
+            if (cur_state->mq != NULLPTR) {
+                // Send a message to the VI queue, and do not set it to be requeued if the queue was full.
+                // The worst case scenario is that the game misses a VI message and has to wait a little longer for the next.
+                ultramodern::enqueue_external_message_src(cur_state->mq, cur_state->msg, false, ultramodern::EventMessageSource::Vi);
+            }
+            vi_remaining_retraces = cur_state->retrace_count;
+        }
+        if (events_context.ai.mq != NULLPTR) {
+            // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
+            ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
+        }
+    }
+
+    if (events_callbacks.vi_callback != nullptr) {
+        events_callbacks.vi_callback();
+    }
+}
+
 void vi_thread_func() {
     ultramodern::set_native_thread_name("VI Thread");
     // This thread should be prioritized over every other thread in the application, as it's what allows
@@ -191,7 +243,7 @@ void vi_thread_func() {
     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Critical);
     using namespace std::chrono_literals;
 
-    int remaining_retraces = 1;
+    if (ultramodern::deterministic()) return;   // det_step drives retraces
 
     while (!exited) {
         // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
@@ -218,64 +270,33 @@ void vi_thread_func() {
         }
         total_vis = new_total_vis;
 
-        // If the game hasn't started yet, set a dummy VI mode and origin.
-        // Also install the dummy mode if the game IS "started" but has not yet
-        // handed us a real VI mode via osViSetMode (next_state->mode still null).
-        // Without this second condition there is a startup race: if start_game()
-        // sets game_status=Running before/at the moment preinit() spawns this VI
-        // thread, the very first tick sees is_game_started()==true, skips the dummy
-        // path, and update_vi() below dereferences a null next_state->mode
-        // (&next_mode->comRegs, fault @+0x1c) → SIGSEGV. Guarding on a null mode
-        // makes the ordering race-safe (and covers the general "running but no VI
-        // mode set yet" window before the game's first osViSetMode).
-        if (!ultramodern::is_game_started() || events_context.vi.get_next_state()->mode == nullptr) {
-            static bool odd = false;
-            set_dummy_vi(odd);
-            odd = !odd;
-        }
-
-        // Queue a screen update for the graphics thread with the current VI register state.
-        // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
-        events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
-
-        // Update VI registers and swap VI modes.
-        events_context.vi.update_vi();
-
-        // If the game has started, handle sending VI and AI events.
-        if (ultramodern::is_game_started()) {
-            remaining_retraces--;
-
-            std::lock_guard lock{ events_context.message_mutex };
-            ViState* cur_state = events_context.vi.get_cur_state();
-            if (remaining_retraces == 0) {
-                if (cur_state->mq != NULLPTR) {
-                    // Send a message to the VI queue, and do not set it to be requeued if the queue was full.
-                    // The worst case scenario is that the game misses a VI message and has to wait a little longer for the next.
-                    ultramodern::enqueue_external_message_src(cur_state->mq, cur_state->msg, false, ultramodern::EventMessageSource::Vi);
-                }
-                remaining_retraces = cur_state->retrace_count;
-            }
-            if (events_context.ai.mq != NULLPTR) {
-                // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
-                ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
-            }
-        }
-
-        if (events_callbacks.vi_callback != nullptr) {
-            events_callbacks.vi_callback();
-        }
+        vi_tick();
     }
 }
+
+// Step mode: completions are held here and delivered by the game thread that submitted the task,
+// once the task is done, so they reach the game at the same point in every run.
+struct DetCompletion { PTR(OSMesgQueue) mq; OSMesg msg; ultramodern::EventMessageSource src; };
+static std::vector<DetCompletion> det_completions;
+static moodycamel::LightweightSemaphore det_task_done;
 
 void sp_complete() {
     uint8_t* rdram = events_context.rdram;
     std::lock_guard lock{ events_context.message_mutex };
+    if (ultramodern::deterministic()) {
+        det_completions.push_back({ events_context.sp.mq, events_context.sp.msg, ultramodern::EventMessageSource::Sp });
+        return;
+    }
     ultramodern::enqueue_external_message_src(events_context.sp.mq, events_context.sp.msg, false, ultramodern::EventMessageSource::Sp);
 }
 
 void dp_complete() {
     uint8_t* rdram = events_context.rdram;
     std::lock_guard lock{ events_context.message_mutex };
+    if (ultramodern::deterministic()) {
+        det_completions.push_back({ events_context.dp.mq, events_context.dp.msg, ultramodern::EventMessageSource::Dp });
+        return;
+    }
     ultramodern::enqueue_external_message_src(events_context.dp.mq, events_context.dp.msg, false, ultramodern::EventMessageSource::Dp);
 }
 
@@ -302,6 +323,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
 
         // Tell the game that the RSP has completed
         sp_complete();
+        if (ultramodern::deterministic()) det_task_done.signal();
     }
 }
 
@@ -388,6 +410,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
         // the read finishes causes a race (SIGBUS on uncommitted RDRAM).
         sp_complete();
         dp_complete();
+        if (ultramodern::deterministic()) det_task_done.signal();
         // TODO hook the parsed event up to the actual parsing point when a callback is added to RT64.
         ultramodern::extensions::on_displaylist_parsed(displaylist);
         ultramodern::extensions::on_displaylist_completed(displaylist);
@@ -599,6 +622,32 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
     // Set all other tasks as the RSP task
     else {
         events_context.sp_task_queue.enqueue(task);
+    }
+
+    if (ultramodern::deterministic()) {
+        det_task_done.wait();
+        std::lock_guard lock{ events_context.message_mutex };
+        for (const DetCompletion& c : det_completions) {
+            ultramodern::enqueue_external_message_src(c.mq, c.msg, false, c.src);
+        }
+        det_completions.clear();
+    }
+}
+
+// Every game thread is blocked: advance game time to the next timer deadline or VI retrace,
+// whichever is first, and fire it. A frame of the 46.875 MHz count is 781250 ticks.
+void ultramodern::det_step(RDRAM_ARG1) {
+    static uint64_t det_vis = 0;
+    constexpr uint64_t vi_ticks = 46875000 / 60;
+    uint64_t next_vi = (det_vis + 1) * vi_ticks;
+    uint64_t next_timer = det_next_timer(PASS_RDRAM1);
+    uint64_t t = std::min(next_vi, next_timer);
+    if (t > det_now()) det_set_now(t);
+    det_fire_timers(PASS_RDRAM det_now());
+    if (next_vi <= det_now()) {
+        det_vis++;
+        total_vis = det_vis;
+        vi_tick();
     }
 }
 
