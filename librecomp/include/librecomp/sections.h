@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "recomp.h"
+#include "recomp_m33.h"
 
 #define ARRLEN(x) (sizeof(x) / sizeof((x)[0]))
 
@@ -10,6 +11,8 @@ typedef struct {
     recomp_func_t* func;
     uint32_t offset;
     uint32_t rom_size;
+    // The mapped entry (output_mode = "m33"); null in default output.
+    recomp_m33_func_t* func_m33;
 } FuncEntry;
 
 typedef enum {
