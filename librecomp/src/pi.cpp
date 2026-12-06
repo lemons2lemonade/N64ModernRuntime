@@ -269,6 +269,11 @@ void ultramodern::join_saving_thread() {
     }
 }
 
+// MC_GCOUNT's PI-DMA asset classifier (n64fabric runtime/gcount.c). Weak: binaries that link
+// librecomp without it (unit tests) leave these null.
+extern "C" __attribute__((weak)) void mc_gcount_set_rom(const uint8_t* rom, size_t len);
+extern "C" __attribute__((weak)) void mc_gcount_note_dma(uint32_t rom_off, uint32_t ram_addr, uint32_t len);
+
 void do_dma(RDRAM_ARG PTR(OSMesgQueue) mq, gpr rdram_address, uint32_t physical_addr, uint32_t size, uint32_t direction) {
     // TODO asynchronous transfer
     // TODO implement unaligned DMA correctly
@@ -281,6 +286,14 @@ void do_dma(RDRAM_ARG PTR(OSMesgQueue) mq, gpr rdram_address, uint32_t physical_
         if (physical_addr >= recomp::rom_base) {
             // read cart rom
             recomp::do_rom_read(rdram, rdram_address, physical_addr, size);
+            {
+                static const bool s_gcount = std::getenv("MC_GCOUNT") != nullptr;
+                if (s_gcount && mc_gcount_note_dma && mc_gcount_set_rom) {
+                    static bool s_rom_set = false;
+                    if (!s_rom_set) { mc_gcount_set_rom(rom.data(), rom.size()); s_rom_set = true; }
+                    mc_gcount_note_dma(physical_addr - recomp::rom_base, (uint32_t)rdram_address, size);
+                }
+            }
 
             // Overlay relocation hook: Pokemon Stadium 2 (and its engine family) DMAs its 88
             // relocatable code "fragments" from ROM to a RUNTIME address that differs from the
