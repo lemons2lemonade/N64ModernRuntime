@@ -229,6 +229,26 @@ extern "C" void osCreateMesgQueue(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) ms
     hmq.blocked_on_send = NULLPTR;
 }
 
+// Equivalence hashing (MC_HASH_MASK_MQ): the RDRAM offset of every created queue's validCount
+// (first follows it), so builds that do and do not write them back can be compared.
+extern "C" size_t ultramodern_mq_count_spans(uint32_t* offsets, size_t max) {
+    std::lock_guard<std::mutex> lock(hmq_mutex);
+    size_t n = 0;
+    for (const auto& entry : host_queues) {
+        if (n < max) offsets[n] = (uint32_t)entry.first - 0x80000000u + (uint32_t)offsetof(OSMesgQueue, validCount);
+        n++;
+    }
+    return n;
+}
+
+// HostMQ is authoritative, but games read a queue's count from RDRAM (libultra's MQ_GET_COUNT,
+// MQ_IS_EMPTY, MQ_IS_FULL), so every change is written back to the guest struct.
+static void mirror_to_guest(RDRAM_ARG PTR(OSMesgQueue) mq_, const HostMQ* hmq) {
+    OSMesgQueue* mq = TO_PTR(OSMesgQueue, mq_);
+    mq->validCount = hmq->validCount;
+    mq->first = hmq->first;
+}
+
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
     if (!valid_mq_ptr(mq_)) {
         return false;
@@ -262,6 +282,7 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
         hmq->buf[last] = msg;
         hmq->validCount++;
     }
+    mirror_to_guest(PASS_RDRAM mq_, hmq);
 
     if (!host_tq_empty(&hmq->blocked_on_recv)) {
         ultramodern::schedule_running_thread(PASS_RDRAM host_tq_pop(PASS_RDRAM &hmq->blocked_on_recv));
@@ -298,6 +319,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
 
     hmq->first = (hmq->first + 1) % hmq->msgCount;
     hmq->validCount--;
+    mirror_to_guest(PASS_RDRAM mq_, hmq);
 
     if (!host_tq_empty(&hmq->blocked_on_send)) {
         ultramodern::schedule_running_thread(PASS_RDRAM host_tq_pop(PASS_RDRAM &hmq->blocked_on_send));
