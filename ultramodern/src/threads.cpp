@@ -192,7 +192,7 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
 void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
     thread_context->running.wait();
     UltraThreadContext* cur = get_thread_context(PASS_RDRAM ultramodern::this_thread());
-    if (cur && cur != thread_context) {
+    if (cur != thread_context) {
         osDestroyThread(PASS_RDRAM NULLPTR);
     }
 }
@@ -361,12 +361,21 @@ extern "C" void osDestroyThread(RDRAM_ARG PTR(OSThread) t_) {
     }
     // Otherwise if the thread isn't stopped, remove it from its currrent queue., 
     if (t->state != OSThreadState::STOPPED) {
-        ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_);
+        if (t->queue != NULLPTR) {
+            ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_);
+        } else {
+            ultramodern::host_mq_remove_thread(PASS_RDRAM t_);
+        }
     }
     // Check if the thread has already been destroyed to prevent destroying it again.
-    UltraThreadContext* cur_context = t->context;
+    UltraThreadContext* cur_context = get_thread_context(PASS_RDRAM t_);
     if (cur_context != nullptr) {
         // Mark the target thread as destroyed and resume it. When it starts it'll check this and terminate itself instead of resuming.
+        // The shadow entry goes too: get_thread_context would otherwise restore the context and resurrect the thread.
+        {
+            std::lock_guard<std::mutex> lock(ctx_shadow_mutex);
+            ctx_shadow.erase(t_);
+        }
         t->context = nullptr;
         cur_context->running.signal();
     }

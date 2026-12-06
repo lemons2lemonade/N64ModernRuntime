@@ -102,6 +102,26 @@ static PTR(OSThread) host_tq_pop(RDRAM_ARG PTR(OSThread)* head) {
     return ret;
 }
 
+// A thread blocked in osRecvMesg/osSendMesg sits in a HostMQ list and its t->queue stays NULLPTR,
+// so osDestroyThread must unlink it here, or a later message wakes a destroyed thread.
+bool ultramodern::host_mq_remove_thread(RDRAM_ARG PTR(OSThread) t_) {
+    std::lock_guard<std::mutex> lock(hmq_mutex);
+    for (auto& entry : host_queues) {
+        for (PTR(OSThread)* head : { &entry.second.blocked_on_recv, &entry.second.blocked_on_send }) {
+            PTR(OSThread)* cur = head;
+            int limit = 64;
+            while (*cur != NULLPTR && valid_mq_ptr(*cur) && --limit > 0) {
+                if (*cur == t_) {
+                    *cur = TO_PTR(OSThread, t_)->next;
+                    return true;
+                }
+                cur = &TO_PTR(OSThread, *cur)->next;
+            }
+        }
+    }
+    return false;
+}
+
 static bool host_tq_empty(PTR(OSThread)* head) {
     PTR(OSThread) h = *head;
     if (h == NULLPTR) return true;
