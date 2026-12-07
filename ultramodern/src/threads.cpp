@@ -39,6 +39,13 @@ static UltraThreadContext* get_thread_context(RDRAM_ARG PTR(OSThread) t_) {
     return nullptr;
 }
 
+// A dead thread's shadow entry must go with it, or get_thread_context restores a freed context.
+static void forget_thread_context(PTR(OSThread) t_, UltraThreadContext* ctx) {
+    std::lock_guard<std::mutex> lock(ctx_shadow_mutex);
+    auto it = ctx_shadow.find(t_);
+    if (it != ctx_shadow.end() && it->second == ctx) ctx_shadow.erase(it);
+}
+
 // Equivalence hashing (MC_FRAME_HASH): the RDRAM offsets of every created guest OSThread's
 // `context` field, which holds a host pointer that moves with the binary's layout. Hashes
 // compare builds of different code (default vs output_mode = "m33"), so they skip these bytes.
@@ -267,6 +274,7 @@ static void _thread_func(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) entry
 
     cur_ctx = get_thread_context(PASS_RDRAM self_);
     if (cur_ctx == thread_context) {
+        forget_thread_context(self_, thread_context);
         self->context = nullptr;
         run_next_thread(PASS_RDRAM1);
     }
@@ -371,11 +379,7 @@ extern "C" void osDestroyThread(RDRAM_ARG PTR(OSThread) t_) {
     UltraThreadContext* cur_context = get_thread_context(PASS_RDRAM t_);
     if (cur_context != nullptr) {
         // Mark the target thread as destroyed and resume it. When it starts it'll check this and terminate itself instead of resuming.
-        // The shadow entry goes too: get_thread_context would otherwise restore the context and resurrect the thread.
-        {
-            std::lock_guard<std::mutex> lock(ctx_shadow_mutex);
-            ctx_shadow.erase(t_);
-        }
+        forget_thread_context(t_, cur_context);
         t->context = nullptr;
         cur_context->running.signal();
     }
