@@ -61,7 +61,9 @@ if (WIN32)
 endif()
 
 add_subdirectory(${PROJECT_SOURCE_DIR}/../thirdparty/miniz ${CMAKE_CURRENT_BINARY_DIR}/miniz)
-add_subdirectory(${PROJECT_SOURCE_DIR}/../N64Recomp ${CMAKE_CURRENT_BINARY_DIR}/N64Recomp EXCLUDE_FROM_ALL)
+# Overridable so a consumer can build against a sibling N64Recomp checkout; defaults to the submodule.
+set(N64RECOMP_DIR ${PROJECT_SOURCE_DIR}/../N64Recomp CACHE PATH "N64Recomp checkout")
+add_subdirectory(${N64RECOMP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/N64Recomp EXCLUDE_FROM_ALL)
 
 target_link_libraries(librecomp PRIVATE ultramodern N64Recomp LiveRecomp)
 target_link_libraries(librecomp PUBLIC miniz)
