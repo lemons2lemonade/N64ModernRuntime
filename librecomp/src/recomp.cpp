@@ -762,6 +762,9 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 // this the flat-rdram model returns zeroed/garbage and those busy-waits never exit.
                 recomp::mmio_init(rdram);
 
+                // The entrypoint runs on this thread before any guest thread exists (which would set it).
+                recomp_m33_rdram = rdram;
+
                 try {
                     game_entry.entrypoint(rdram, context);
                 } catch (ultramodern::thread_terminated& terminated) {
